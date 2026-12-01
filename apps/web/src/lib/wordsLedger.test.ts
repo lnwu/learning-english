@@ -397,6 +397,42 @@ describe("WordsLedger 词库命令", () => {
     });
   });
 
+  it("重置练习记录会等待进行中的同步落地后再写库", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 1 });
+
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((resolve) => {
+      releaseSync = resolve;
+    });
+    const writes: string[] = [];
+    repo.commitWordOperations = async (operations) => {
+      const isReset = operations.every(
+        (operation) =>
+          operation.type === "update" &&
+          (operation.fields as { reviews?: unknown[] }).reviews?.length === 0,
+      );
+      writes.push(isReset ? "reset" : "attempt");
+      if (!isReset) await syncGate;
+    };
+
+    const syncing = ledger.sync();
+    const resetting = ledger.resetPracticeRecords();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(writes).toEqual(["attempt"]);
+    expect(queue.load()).toHaveLength(1);
+
+    const during = ledger.sync();
+
+    releaseSync();
+    await Promise.all([syncing, resetting, during]);
+
+    expect(writes).toEqual(["attempt", "reset"]);
+    expect(queue.load()).toHaveLength(0);
+  });
+
   it("未登录时写命令抛出未登录错误", async () => {
     const ledger = new WordsLedger({
       words: new Words(),

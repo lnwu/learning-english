@@ -28,6 +28,7 @@
   - 其他失败 → 对条目加一次重试，达到上限（3）丢弃并提示 `sync.dataLost`（ledger 递增 `dataLostCount`，由 provider 提示一次）。**不允许静默丢弃**——用户需要知道数据没同步上。
   - localStorage 写失败 → 存储适配器回退内存副本并暴露 `usingMemoryFallback`，ledger 置 `storageFailed` 由 provider 提示 `sync.storageFailed`；此时刷新页面会丢队列，所以必须提示。旧 schema 的队列条目在解析阶段被过滤，不会写入。
 - 触发时机：30s 定时、`visibilitychange`、`online`、手动按钮；`WordsLedger` 内部防并发（这些触发源会重叠），provider 只负责接线与提示。
+- 重置与同步的先后：`WordsLedger.sync()` 复用进行中的任务（多次触发共用同一个 Promise），而 `resetPracticeRecords()` 先等这次任务落地，再写重置字段，期间拒绝启动新的同步。同一客户端的两个批次没有到达顺序保证，若重置写先到、载有旧练习数据的同步写后到，重置结果会被旧数据盖掉。
 - 批量写入走 `lib/chunkedCommit.ts` 的 `commitInChunks`（纯分片执行器：`commitChunk` 注入，成功/失败逐片回报；不注入失败回调时错误向外抛），Firestore 侧统一由 `lib/wordsRepo.ts` 的 `commitWordOperations` 承担（`batchLimit`/批，一次调用一个批次序列）。同步链路的队列处置在 `lib/wordSync.ts` 的 `runWordSync`：成功即出队、失败分类后分流（词已删则出队、否则加一次重试）、重试超限丢弃，单片失败不阻断后续分片；跨片被丢弃的条目汇总后只提示一次 `sync.dataLost`，ledger 只向 `runWordSync` 注入 `writeChunk` 与队列端口。
 - 登出时 `WordsLedger.start()` 在 repo 为空的情况下 `removeAllWords` 并清空输入缓存；localStorage 中按 uid 隔离的队列条目**保留**，同一账号下次登录会继续同步，避免丢未同步的练习；按 uid 隔离 key 防止把旧账号的 wordId 写进新账号路径。
 
