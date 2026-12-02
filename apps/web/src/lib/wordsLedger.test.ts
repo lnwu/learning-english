@@ -22,6 +22,7 @@ class FakeRepo implements WordsRepo {
   readonly added: Array<{ word: string; senses: WordSense[] }> = [];
   readonly deleted: string[] = [];
   failure: { code: string } | null = null;
+  onCommit: (() => void) | null = null;
   private handlers: {
     onDocs: (docs: WordDocSnapshot[]) => void;
     onError: (error: unknown) => void;
@@ -47,6 +48,7 @@ class FakeRepo implements WordsRepo {
   }
 
   async commitWordOperations(operations: WordOperation[]) {
+    this.onCommit?.();
     if (this.failure) throw this.failure;
     this.operations.push(operations);
   }
@@ -395,6 +397,74 @@ describe("WordsLedger 词库命令", () => {
       type: "update",
       wordId: "id-apple",
     });
+  });
+
+  it("重置练习记录会等待进行中的同步落地后再写库", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 1 });
+
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((resolve) => {
+      releaseSync = resolve;
+    });
+    const writes: string[] = [];
+    repo.commitWordOperations = async (operations) => {
+      const isReset = operations.every(
+        (operation) =>
+          operation.type === "update" &&
+          (operation.fields as { reviews?: unknown[] }).reviews?.length === 0,
+      );
+      writes.push(isReset ? "reset" : "attempt");
+      if (!isReset) await syncGate;
+    };
+
+    const syncing = ledger.sync();
+    const resetting = ledger.resetPracticeRecords();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(writes).toEqual(["attempt"]);
+    expect(queue.load()).toHaveLength(1);
+
+    const during = ledger.sync();
+
+    releaseSync();
+    await Promise.all([syncing, resetting, during]);
+
+    expect(writes).toEqual(["attempt", "reset"]);
+    expect(queue.load()).toHaveLength(0);
+  });
+
+  it("重置写库失败时旧队列已清空，不会被下一次同步写回", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 2 });
+
+    repo.failure = { code: "not-found" };
+    await expect(ledger.resetPracticeRecords()).rejects.toThrow();
+    repo.failure = null;
+
+    expect(queue.load()).toHaveLength(0);
+
+    await ledger.sync();
+
+    expect(repo.operations).toHaveLength(0);
+  });
+
+  it("重置写库期间新记下的复习不会被收尾清队列丢掉", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 2 });
+
+    repo.onCommit = () => {
+      ledger.recordReview("apple", 1, { inputTimeSeconds: 1 });
+    };
+
+    await ledger.resetPracticeRecords();
+
+    repo.onCommit = null;
+    expect(queue.load()).toHaveLength(1);
+    expect(queue.get("id-apple")!.data.reviews).toHaveLength(1);
   });
 
   it("未登录时写命令抛出未登录错误", async () => {
