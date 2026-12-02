@@ -380,6 +380,11 @@ export class WordsLedger {
     try {
       if (this.#syncTask) await this.#syncTask;
 
+      // 队列里的旧复习同样属于被删除的数据：写库前清空，失败的写才不会被下一次同步盖回去，
+      // 写库期间新记下的复习也不会在收尾清空时被误删。
+      this.#queue.clear();
+      this.#setStatus({ pendingCount: 0 });
+
       const resetDocs = this.#words.resetPracticeRecords();
 
       await repo.commitWordOperations(
@@ -390,7 +395,6 @@ export class WordsLedger {
         })),
       );
 
-      this.#queue.clear();
       this.#setStatus({ pendingCount: this.#pendingCount() });
     } catch (error) {
       log.error("word.write.failed", "Failed to reset practice records", { op: "reset" }, error);

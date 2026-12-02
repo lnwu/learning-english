@@ -22,6 +22,7 @@ class FakeRepo implements WordsRepo {
   readonly added: Array<{ word: string; senses: WordSense[] }> = [];
   readonly deleted: string[] = [];
   failure: { code: string } | null = null;
+  onCommit: (() => void) | null = null;
   private handlers: {
     onDocs: (docs: WordDocSnapshot[]) => void;
     onError: (error: unknown) => void;
@@ -47,6 +48,7 @@ class FakeRepo implements WordsRepo {
   }
 
   async commitWordOperations(operations: WordOperation[]) {
+    this.onCommit?.();
     if (this.failure) throw this.failure;
     this.operations.push(operations);
   }
@@ -431,6 +433,38 @@ describe("WordsLedger 词库命令", () => {
 
     expect(writes).toEqual(["attempt", "reset"]);
     expect(queue.load()).toHaveLength(0);
+  });
+
+  it("重置写库失败时旧队列已清空，不会被下一次同步写回", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 2 });
+
+    repo.failure = { code: "not-found" };
+    await expect(ledger.resetPracticeRecords()).rejects.toThrow();
+    repo.failure = null;
+
+    expect(queue.load()).toHaveLength(0);
+
+    await ledger.sync();
+
+    expect(repo.operations).toHaveLength(0);
+  });
+
+  it("重置写库期间新记下的复习不会被收尾清队列丢掉", async () => {
+    const { repo, queue, ledger } = setup();
+    repo.emit([makeDoc("apple")]);
+    ledger.recordReview("apple", 3, { inputTimeSeconds: 2 });
+
+    repo.onCommit = () => {
+      ledger.recordReview("apple", 1, { inputTimeSeconds: 1 });
+    };
+
+    await ledger.resetPracticeRecords();
+
+    repo.onCommit = null;
+    expect(queue.load()).toHaveLength(1);
+    expect(queue.get("id-apple")!.data.reviews).toHaveLength(1);
   });
 
   it("未登录时写命令抛出未登录错误", async () => {
