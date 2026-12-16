@@ -58,7 +58,8 @@ export class WordsLedger {
   #queue: QueueStorage;
   #status: WordsLedgerStatus = { ...INITIAL_WORDS_LEDGER_STATUS };
   #listeners = new Set<StatusListener>();
-  #syncing = false;
+  #syncTask: Promise<void> | null = null;
+  #resetting = false;
   #wordsLoaded = false;
 
   constructor(deps: WordsLedgerDeps) {
@@ -222,14 +223,23 @@ export class WordsLedger {
       return;
     }
 
-    if (this.#syncing) return;
+    if (this.#syncTask) return this.#syncTask;
+    if (this.#resetting) return;
 
     const queue = this.#queue.load();
     if (queue.length === 0) return;
 
-    this.#syncing = true;
     this.#setStatus({ syncing: true });
 
+    const task = this.#runSync(repo, queue).finally(() => {
+      this.#syncTask = null;
+      this.#setStatus({ syncing: false });
+    });
+    this.#syncTask = task;
+    return task;
+  };
+
+  async #runSync(repo: WordsRepo, queue: SyncQueueItem[]): Promise<void> {
     try {
       const updates = buildWordUpdates(queue);
       const result = await runWordSync({
@@ -267,11 +277,8 @@ export class WordsLedger {
     } catch (error) {
       log.error("sync.batch.failed", "Sync failed", { pendingCount: this.#pendingCount() }, error);
       this.#setStatus({ pendingCount: this.#pendingCount() });
-    } finally {
-      this.#syncing = false;
-      this.#setStatus({ syncing: false });
     }
-  };
+  }
 
   addWord = async (word: string, senses: WordSense[], sources: WordSource[]): Promise<string> => {
     const repo = this.#repo;
@@ -369,7 +376,15 @@ export class WordsLedger {
       throw new Error(tNow("error.notAuthenticated"));
     }
 
+    this.#resetting = true;
     try {
+      if (this.#syncTask) await this.#syncTask;
+
+      // 队列里的旧复习同样属于被删除的数据：写库前清空，失败的写才不会被下一次同步盖回去，
+      // 写库期间新记下的复习也不会在收尾清空时被误删。
+      this.#queue.clear();
+      this.#setStatus({ pendingCount: 0 });
+
       const resetDocs = this.#words.resetPracticeRecords();
 
       await repo.commitWordOperations(
@@ -380,11 +395,12 @@ export class WordsLedger {
         })),
       );
 
-      this.#queue.clear();
       this.#setStatus({ pendingCount: this.#pendingCount() });
     } catch (error) {
       log.error("word.write.failed", "Failed to reset practice records", { op: "reset" }, error);
       throw new Error(tNow("error.resetFailed"));
+    } finally {
+      this.#resetting = false;
     }
   };
 }
